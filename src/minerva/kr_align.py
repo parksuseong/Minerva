@@ -109,9 +109,10 @@ def analyze(bars: list[Bar]) -> dict:
             j -= 1
         since = bars[j].day.isoformat()
     recent = range(max(1, i - RECENT + 1), i + 1)
-    k_cross_up = any(
-        k[j - 1] is not None and k[j] is not None and k[j - 1] <= 20 < k[j] for j in recent
-    )
+    crosses = [
+        j for j in recent if k[j - 1] is not None and k[j] is not None and k[j - 1] <= 20 < k[j]
+    ]
+    k_cross_up = bool(crosses)
     k_drop = any(
         k[j - 1] is not None and k[j] is not None and k[j - 1] >= 80 > k[j] for j in recent
     )
@@ -162,6 +163,10 @@ def analyze(bars: list[Bar]) -> dict:
         "rev_bars": (run_end - run_start + 1) if run_end is not None else 0,
         "rev_full": full_rev,
         "rev_ongoing": run_end == i,
+        "rev_from_data_start": bool(
+            run_start is not None and (run_start == 0 or ma[120][run_start - 1] is None)
+        ),
+        "cross_date": bars[crosses[-1]].day.isoformat() if crosses else None,
         "rev_low": (
             round(min(closes[run_start : run_end + 1]), 2) if run_end is not None else None
         ),
@@ -187,7 +192,7 @@ def analyze(bars: list[Bar]) -> dict:
 def fetch(code: str, fetch_bars: Callable | None = None) -> tuple[str, list[Bar]]:
     from minerva.strategy.report import fetch_yahoo
 
-    fetch_bars = fetch_bars or (lambda t: fetch_yahoo(t, "2y", ttl=0))
+    fetch_bars = fetch_bars or (lambda t: fetch_yahoo(t, "5y", ttl=0))
     last: Exception | None = None
     for suf in (".KS", ".KQ"):
         try:
@@ -249,6 +254,8 @@ def stage(r: dict) -> str:
     if r["state"] == "역배":
         return f"역배 진행 중({r['bars_in_state']}일째)"
     miss = ", ".join(n for n, ok in zip(names, pairs) if not ok)
+    if pairs[2] and sum(pairs) < 3:
+        return f"정배 중 단기 눌림(장기선 50>120 유지, 남은 것 {miss})"
     if sum(pairs) == 2:
         extra = ""
         if not pairs[2] and r.get("gap_50_120") is not None:
@@ -263,11 +270,12 @@ def stage(r: dict) -> str:
 def history(r: dict) -> str:
     """장기 역배 이력 한 줄."""
     if not r.get("rev_start"):
-        return "최근 2년 장기 역배(50<120일선) 없음"
+        return "자료 기간(약 5년) 안에 장기 역배(50<120일선) 없음"
     months = r["rev_bars"] / 21
+    cut = "(자료 시작부터, 실제로는 더 김)" if r.get("rev_from_data_start") else ""
     tail = " · 아직 진행 중" if r.get("rev_ongoing") else " → 그 뒤 50일선이 120일선 위로"
     return (
-        f"장기 역배(50<120일선) {r['rev_start']}~{r['rev_end']} 약 {months:.1f}개월"
+        f"장기 역배(50<120일선) {r['rev_start']}{cut}~{r['rev_end']} 약 {months:.1f}개월"
         f"(완전 역배 {r['rev_full']}일){tail} · 그 구간 최저 {r['rev_low']:,.0f}원 대비"
         f" {r['from_low']:+.0f}% · 최근 1년 중 완전 역배 {r['rev_share']}%"
     )
@@ -279,9 +287,9 @@ def buys(data: dict, state: dict) -> list[dict]:
     out = []
     for r in data.get("rows", []):
         st = state.get(r["code"])
-        if st is None or not r.get("buy_zone") or r.get("caution"):
-            continue
-        if (r["state"] == "정배" or r["pairs_up"] >= 2) and not st.get("buy_zone"):
+        if st is None or "buy_cross" not in st or not r.get("buy_zone") or r.get("caution"):
+            continue  # 처음 보거나 옛 상태 파일이면 기억만
+        if (r["state"] == "정배" or r["pairs_up"] >= 2) and r.get("cross_date") != st["buy_cross"]:
             out.append(r)
     return out
 
@@ -363,13 +371,15 @@ def notify(data: dict, state_path: Path, send: Callable | None = None) -> list[d
             continue
         old = state.get(r["code"]) or {}
         rev = r.get("last_reverse") if r["code"] in sent else old.get("alerted_rev")
-        # 보내지 못한 매수각은 기억하지 않아 다음 실행에 다시 보낸다
-        bz = bool(r.get("buy_zone")) and not (r["code"] in want_buy and r["code"] not in bought)
+        # 같은 스토캐 돌파(날짜)는 한 번만. 보내지 못한 매수각은 기억하지 않아 다음 실행에 다시
+        cross = old.get("buy_cross")
+        if r["code"] in bought or (r["code"] not in want_buy and r.get("buy_zone")):
+            cross = r.get("cross_date")
         state[r["code"]] = {
             "state": r["state"],
             "date": r["date"],
             "alerted_rev": rev,
-            "buy_zone": bz,
+            "buy_cross": cross,
         }
     write_json(state_path, state)
     return todo + todo_buy

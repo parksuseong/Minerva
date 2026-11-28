@@ -98,3 +98,70 @@ def test_fetch_rejects_stale():
 
     with pytest.raises(RuntimeError):
         K.fetch("1", lambda t: bars_from([1.0] * 130, start=date(2020, 1, 1)))
+
+
+def _row(**kw):
+    r = {
+        "code": "1",
+        "name": "가",
+        "state": "혼합",
+        "last_reverse": "2026-08-01",
+        "date": "d",
+        "close": 1000.0,
+        "state_since": "d",
+        "stoch": 30.0,
+        "caution": False,
+        "buy_zone": False,
+        "pairs": [True, True, False],
+        "pairs_up": 2,
+        "rising": {"20": True, "50": True},
+        "gap_close_120": 5.0,
+        "gap_50_120": -3.0,
+        "bars_in_state": 4,
+        "ma": {"20": 950.0},
+        "rev_start": "2026-01-02",
+        "rev_end": "2026-11-27",
+        "rev_bars": 210,
+        "rev_full": 80,
+        "rev_ongoing": True,
+        "rev_low": 700.0,
+        "from_low": 42.9,
+        "rev_share": 40,
+    }
+    r.update(kw)
+    return r
+
+
+def test_stage_and_history_text():
+    assert K.stage(_row()).startswith("정배 직전(남은 것 50>120")
+    assert K.stage(_row(state="정배", bars_in_state=9)) == "정배 9일째"
+    assert K.stage(_row(pairs=[True, False, False], pairs_up=1)).startswith("고개 드는 중")
+    assert K.stage(_row(pairs=[False, False, False], pairs_up=0, gap_close_120=-2)).startswith(
+        "바닥 다지는 중"
+    )
+    h = K.history(_row())
+    assert "10.0개월" in h and "진행 중" in h and "+43%" in h
+    assert "없음" in K.history(_row(rev_start=None))
+
+
+def test_pullback_buy_alert_once(tmp_path):
+    st = tmp_path / "a.json"
+    sent = []
+    send = lambda t: sent.append(t) or True  # noqa: E731
+    K.notify({"rows": [_row()]}, st, send=send)  # 첫 실행: 기억만
+    out = K.notify({"rows": [_row(buy_zone=True)]}, st, send=send)
+    assert len(out) == 1 and "눌림 매수각" in sent[-1]
+    assert K.notify({"rows": [_row(buy_zone=True)]}, st, send=send) == []
+    # 볼밴 상단 과매수 이탈이면 매수각 알림 없음
+    K.notify({"rows": [_row()]}, st, send=send)
+    assert K.notify({"rows": [_row(buy_zone=True, caution=True)]}, st, send=send) == []
+    # 쌍이 1개뿐(정배 직전 아님)이면 알리지 않음
+    K.notify({"rows": [_row()]}, st, send=send)
+    assert K.notify({"rows": [_row(buy_zone=True, pairs_up=1)]}, st, send=send) == []
+
+
+def test_buy_send_fail_retries(tmp_path):
+    st = tmp_path / "a.json"
+    K.notify({"rows": [_row()]}, st, send=lambda t: True)
+    assert K.notify({"rows": [_row(buy_zone=True)]}, st, send=lambda t: False) == []
+    assert len(K.notify({"rows": [_row(buy_zone=True)]}, st, send=lambda t: True)) == 1

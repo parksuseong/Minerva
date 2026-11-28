@@ -38,6 +38,7 @@ MAS = (5, 20, 50, 120)
 LOOKBACK = 250
 BB_N, BB_K = 20, 2.0
 RECENT = 3
+SLOPE_BARS = 5  # 이평선 기울기: 5봉 전보다 높으면 오름
 CLOSE_HHMM = (16, 0)  # 이 시각(KST) 전에는 오늘 봉을 미확정으로 본다(15:30 마감 + 야후 지연)
 MAX_AGE_DAYS = 7  # 마지막 봉이 이보다 오래되면 거래 정지·상장폐지로 보고 뺀다
 SLEEP = 0.3
@@ -101,15 +102,17 @@ def analyze(bars: list[Bar]) -> dict:
     lo = max(0, i - LOOKBACK + 1)
     rev = [j for j in range(lo, i + 1) if states[j] == "역배"]
     since = None  # 지금 상태가 몇 봉째인지
+    j = i
     if states[i] is not None:
         j = i
         while j > 0 and states[j - 1] == states[i]:
             j -= 1
         since = bars[j].day.isoformat()
     recent = range(max(1, i - RECENT + 1), i + 1)
-    k_cross_up = any(
-        k[j - 1] is not None and k[j] is not None and k[j - 1] <= 20 < k[j] for j in recent
-    )
+    crosses = [
+        j for j in recent if k[j - 1] is not None and k[j] is not None and k[j - 1] <= 20 < k[j]
+    ]
+    k_cross_up = bool(crosses)
     k_drop = any(
         k[j - 1] is not None and k[j] is not None and k[j - 1] >= 80 > k[j] for j in recent
     )
@@ -117,6 +120,29 @@ def analyze(bars: list[Bar]) -> dict:
         upper is not None and max(b.high for b in bars[max(0, i - RECENT + 1) : i + 1]) >= upper
     )
     above20 = ma[20][i] is not None and closes[i] > ma[20][i]
+
+    # 가장 최근 장기 역배 구간 = 50일선 < 120일선이 이어진 구간(혼합 날이 끼어도 끊기지 않게)
+    def low(j: int) -> bool:
+        return ma[50][j] is not None and ma[120][j] is not None and ma[50][j] < ma[120][j]
+
+    run_end = next((j for j in range(i, -1, -1) if low(j)), None)
+    run_start = run_end
+    while run_start is not None and run_start > 0 and low(run_start - 1):
+        run_start -= 1
+    full_rev = (
+        sum(1 for j in range(run_start, run_end + 1) if states[j] == "역배")
+        if run_end is not None
+        else 0
+    )
+    n_rev = sum(1 for j in range(lo, i + 1) if states[j] == "역배")
+
+    def slope(n: int) -> bool | None:
+        a, b = ma[n][i], ma[n][i - SLOPE_BARS] if i >= SLOPE_BARS else None
+        return None if a is None or b is None else a > b
+
+    def gap(a, b) -> float | None:
+        return None if a is None or b is None or b == 0 else round((a / b - 1) * 100, 1)
+
     return {
         "date": bars[i].day.isoformat(),
         "close": closes[i],
@@ -132,6 +158,32 @@ def analyze(bars: list[Bar]) -> dict:
         ),
         "stoch": round(k[i], 1) if k[i] is not None else None,
         "bb_upper": round(upper, 2) if upper is not None else None,
+        "rev_start": bars[run_start].day.isoformat() if run_start is not None else None,
+        "rev_end": bars[run_end].day.isoformat() if run_end is not None else None,
+        "rev_bars": (run_end - run_start + 1) if run_end is not None else 0,
+        "rev_full": full_rev,
+        "rev_ongoing": run_end == i,
+        "rev_from_data_start": bool(
+            run_start is not None and (run_start == 0 or ma[120][run_start - 1] is None)
+        ),
+        "cross_date": bars[crosses[-1]].day.isoformat() if crosses else None,
+        "rev_low": (
+            round(min(closes[run_start : run_end + 1]), 2) if run_end is not None else None
+        ),
+        "from_low": (
+            round((closes[i] / min(closes[run_start : run_end + 1]) - 1) * 100, 1)
+            if run_end is not None
+            else None
+        ),
+        "rev_share": round(n_rev / (i - lo + 1) * 100),
+        "pairs": [
+            bool(ma[a][i] is not None and ma[b][i] is not None and ma[a][i] > ma[b][i])
+            for a, b in zip(MAS, MAS[1:])
+        ],
+        "rising": {str(n): slope(n) for n in (20, 50, 120)},
+        "gap_close_120": gap(closes[i], ma[120][i]),
+        "gap_50_120": gap(ma[50][i], ma[120][i]),
+        "bars_in_state": (i - j + 1) if states[i] is not None else 0,
         "caution": bool(bb_top and k_drop),
         "buy_zone": bool(above20 and k_cross_up),
     }
@@ -140,7 +192,7 @@ def analyze(bars: list[Bar]) -> dict:
 def fetch(code: str, fetch_bars: Callable | None = None) -> tuple[str, list[Bar]]:
     from minerva.strategy.report import fetch_yahoo
 
-    fetch_bars = fetch_bars or (lambda t: fetch_yahoo(t, "2y", ttl=0))
+    fetch_bars = fetch_bars or (lambda t: fetch_yahoo(t, "5y", ttl=0))
     last: Exception | None = None
     for suf in (".KS", ".KQ"):
         try:
@@ -168,6 +220,7 @@ def run(
         try:
             ticker, bars = fetch(s["code"], fetch_bars)
             r = analyze(confirmed(bars, now))
+            r["stage"], r["history"] = stage(r), history(r)
             rows.append(
                 {
                     "code": s["code"],
@@ -191,6 +244,69 @@ def run(
     }
 
 
+def stage(r: dict) -> str:
+    """지금 단계 한 줄: 정배 며칠째 / 정배 직전 / 고개 드는 중 / 바닥 다지는 중 / 역배 진행 중."""
+    names = ("5>20", "20>50", "50>120")
+    pairs = r.get("pairs") or [False] * 3
+    up = r.get("rising") or {}
+    if r["state"] == "정배":
+        return f"정배 {r['bars_in_state']}일째"
+    if r["state"] == "역배":
+        return f"역배 진행 중({r['bars_in_state']}일째)"
+    miss = ", ".join(n for n, ok in zip(names, pairs) if not ok)
+    if pairs[2] and sum(pairs) < 3:
+        return f"정배 중 단기 눌림(장기선 50>120 유지, 남은 것 {miss})"
+    if sum(pairs) == 2:
+        extra = ""
+        if not pairs[2] and r.get("gap_50_120") is not None:
+            extra = f", 50일선이 120일선 {r['gap_50_120']:+.1f}%"
+        return f"정배 직전(남은 것 {miss}{extra})"
+    lifting = (r.get("gap_close_120") or -1) > 0 and up.get("20") and up.get("50")
+    if lifting:
+        return f"고개 드는 중(20·50일선 오름, 120일선 위, 남은 것 {miss})"
+    return f"바닥 다지는 중(남은 것 {miss})"
+
+
+def history(r: dict) -> str:
+    """장기 역배 이력 한 줄."""
+    if not r.get("rev_start"):
+        return "자료 기간(약 5년) 안에 장기 역배(50<120일선) 없음"
+    months = r["rev_bars"] / 21
+    cut = "(자료 시작부터, 실제로는 더 김)" if r.get("rev_from_data_start") else ""
+    tail = " · 아직 진행 중" if r.get("rev_ongoing") else " → 그 뒤 50일선이 120일선 위로"
+    return (
+        f"장기 역배(50<120일선) {r['rev_start']}{cut}~{r['rev_end']} 약 {months:.1f}개월"
+        f"(완전 역배 {r['rev_full']}일){tail} · 그 구간 최저 {r['rev_low']:,.0f}원 대비"
+        f" {r['from_low']:+.0f}% · 최근 1년 중 완전 역배 {r['rev_share']}%"
+    )
+
+
+def buys(data: dict, state: dict) -> list[dict]:
+    """눌림 매수각 새로 뜸: 정배이거나 정배 직전(쌍 2개 이상), 볼밴 상단 과매수 이탈 아님,
+    직전 실행에는 매수각이 아니었음. 처음 보는 종목은 기억만."""
+    out = []
+    for r in data.get("rows", []):
+        st = state.get(r["code"])
+        if st is None or "buy_cross" not in st or not r.get("buy_zone") or r.get("caution"):
+            continue  # 처음 보거나 옛 상태 파일이면 기억만
+        if (r["state"] == "정배" or r["pairs_up"] >= 2) and r.get("cross_date") != st["buy_cross"]:
+            out.append(r)
+    return out
+
+
+def buy_text(rows: list[dict]) -> str:
+    lines = ["🛒 국장 눌림 매수각(20일선 위 유지 + 스토캐 20 상향 돌파, 확정 봉)"]
+    for r in rows:
+        lines.append(
+            f"- {r['name']}({r['code']}) {r['close']:,.0f}원 · {stage(r)}"
+            f" · 20일선 {r['ma']['20']:,.0f}원(깨지면 진입 X)"
+        )
+    lines.append(
+        "지표 분석 참고·미검증. 한 번에 사지 말고 분할로. 관심 목록이지 매수 추천이 아닙니다."
+    )
+    return "\n".join(lines)
+
+
 def flips(data: dict, state: dict) -> list[dict]:
     """알림 대상: 지금 정배, 지난 LOOKBACK봉 안에 역배 있었음, 직전 상태가 정배 아님,
     그 역배가 지난번 알린 역배보다 뒤(정배↔혼합 흔들림으로 같은 전환을 다시 알리지 않게).
@@ -205,6 +321,10 @@ def flips(data: dict, state: dict) -> list[dict]:
     return out
 
 
+def _pct(v) -> str:
+    return "-" if v is None else f"{v:+.1f}%"
+
+
 def alert_text(rows: list[dict]) -> str:
     lines = ["🌱 국장 역배→정배 전환(일봉 5>20>50>120, 확정 봉)"]
     for r in rows:
@@ -216,8 +336,9 @@ def alert_text(rows: list[dict]) -> str:
             else ""
         )
         lines.append(
-            f"- {r['name']}({r['code']}) {r['close']:,.0f}원, {r['state_since']}부터 정배, "
-            f"마지막 역배 {r['last_reverse']}, 스토캐 {r['stoch']}{tag}"
+            f"- {r['name']}({r['code']}) {r['close']:,.0f}원, {r['state_since']}부터 정배"
+            f"\n  이력: {history(r)}\n  지금: 120일선 대비 {_pct(r.get('gap_close_120'))},"
+            f" 스토캐 {r['stoch']}{tag}"
         )
     lines.append(
         "지표 분석 참고·미검증. 볼밴 상단+과매수 이탈 자리는 피하고,"
@@ -231,13 +352,17 @@ def notify(data: dict, state_path: Path, send: Callable | None = None) -> list[d
     """전환이 있으면 한 번 보내고, 보내기에 성공해야 상태를 남긴다(실패면 다음 실행에 다시)."""
     state = read_json(state_path) or {}
     todo = flips(data, state)
-    if todo:
-        if send is None:
-            from minerva import notify as nt
+    todo_buy = buys(data, state)
+    want_buy = {r["code"] for r in todo_buy}
+    if send is None and (todo or todo_buy):
+        from minerva import notify as nt
 
-            send = nt.send
-        if not send(alert_text(todo)):
-            return []
+        send = nt.send
+    if todo and not send(alert_text(todo)):
+        return []
+    if todo_buy and not send(buy_text(todo_buy)):
+        todo_buy = []  # 다음 실행에 다시(buy_zone을 기억하지 않음)
+    bought = {r["code"] for r in todo_buy}
     # 지금 상태를 남긴다. 역배 이력 없이 정배인 종목도 정배로 남겨
     # 같은 정배 구간에 다시 알리지 않는다
     sent = {r["code"] for r in todo}
@@ -246,9 +371,18 @@ def notify(data: dict, state_path: Path, send: Callable | None = None) -> list[d
             continue
         old = state.get(r["code"]) or {}
         rev = r.get("last_reverse") if r["code"] in sent else old.get("alerted_rev")
-        state[r["code"]] = {"state": r["state"], "date": r["date"], "alerted_rev": rev}
+        # 같은 스토캐 돌파(날짜)는 한 번만. 보내지 못한 매수각은 기억하지 않아 다음 실행에 다시
+        cross = old.get("buy_cross")
+        if r["code"] in bought or (r["code"] not in want_buy and r.get("buy_zone")):
+            cross = r.get("cross_date")
+        state[r["code"]] = {
+            "state": r["state"],
+            "date": r["date"],
+            "alerted_rev": rev,
+            "buy_cross": cross,
+        }
     write_json(state_path, state)
-    return todo
+    return todo + todo_buy
 
 
 def main(argv: list[str] | None = None) -> int:

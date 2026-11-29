@@ -31,7 +31,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
-from minerva.strategy.indicators import Bar, sma, stoch_fast_k
+from minerva.strategy.indicators import Bar, resample, sma, stoch_fast_k, tm_states
 
 KST = timezone(timedelta(hours=9))
 MAS = (5, 20, 50, 120)
@@ -42,6 +42,8 @@ SLOPE_BARS = 5  # 이평선 기울기: 5봉 전보다 높으면 오름
 CLOSE_HHMM = (16, 0)  # 이 시각(KST) 전에는 오늘 봉을 미확정으로 본다(15:30 마감 + 야후 지연)
 MAX_AGE_DAYS = 7  # 마지막 봉이 이보다 오래되면 거래 정지·상장폐지로 보고 뺀다
 SLEEP = 0.3
+MA_BARS = 1260  # 이평 배열·역배 이력은 최근 약 5년 일봉으로 본다(예전 범위 그대로)
+FRAMES = (("D", "일봉"), ("W", "주봉"), ("M", "월봉"), ("Y", "연봉"))
 NOTE = (
     "관심 목록이지 매수 추천이 아닙니다."
     " 정배 전환 알림과 참고 칸은 지표 분석 참고이고 미검증입니다."
@@ -192,7 +194,7 @@ def analyze(bars: list[Bar]) -> dict:
 def fetch(code: str, fetch_bars: Callable | None = None) -> tuple[str, list[Bar]]:
     from minerva.strategy.report import fetch_yahoo
 
-    fetch_bars = fetch_bars or (lambda t: fetch_yahoo(t, "5y", ttl=0))
+    fetch_bars = fetch_bars or (lambda t: fetch_yahoo(t, "max", ttl=0))  # 연봉 SCR용 전체
     last: Exception | None = None
     for suf in (".KS", ".KQ"):
         try:
@@ -219,8 +221,10 @@ def run(
     for s in watch.get("stocks", []):
         try:
             ticker, bars = fetch(s["code"], fetch_bars)
-            r = analyze(confirmed(bars, now))
+            bars = confirmed(bars, now)
+            r = analyze(bars[-MA_BARS:])
             r["stage"], r["history"] = stage(r), history(r)
+            r["scr"] = scr_frames(bars, now.astimezone(KST).date())
             rows.append(
                 {
                     "code": s["code"],
@@ -242,6 +246,142 @@ def run(
         "rows": rows,
         "errors": errors,
     }
+
+
+def frame_bars(daily: list[Bar], frame: str, today) -> tuple[list[Bar], Bar | None]:
+    """(확정 봉들, 진행 중 봉). 주봉은 금요일 마감 또는 다음 주, 월·연봉은 그 달·해 마지막
+    평일 마감 또는 다음 달·해가 되면 확정. 휴장으로 금요일·말일이 비면 다음 기간에 확정된다."""
+    if frame == "D" or not daily:
+        return list(daily), None
+    if frame == "Y":
+        out, group = [], []
+        for b in daily:
+            if group and b.day.year != group[0].day.year:
+                out.append(_merge_all(group))
+                group = []
+            group.append(b)
+        if group:
+            out.append(_merge_all(group))
+    else:
+        out = resample(daily, frame)
+    last = daily[-1].day
+    nxt = last + timedelta(days=1)
+    while nxt.weekday() >= 5:
+        nxt += timedelta(days=1)
+    if frame == "W":
+        done = last.weekday() == 4 or today.isocalendar()[:2] > last.isocalendar()[:2]
+    elif frame == "M":
+        done = nxt.month != last.month or (today.year, today.month) > (last.year, last.month)
+    else:
+        done = nxt.year != last.year or today.year > last.year
+    return (out, None) if done else (out[:-1], out[-1])
+
+
+def _merge_all(group: list[Bar]) -> Bar:
+    return Bar(
+        day=group[-1].day,
+        open=group[0].open,
+        high=max(b.high for b in group),
+        low=min(b.low for b in group),
+        close=group[-1].close,
+        volume=sum(b.volume for b in group),
+    )
+
+
+def _r1(v):
+    return None if v is None else round(v, 1)
+
+
+def _scr_one(bars: list[Bar]) -> dict:
+    """마지막 봉의 SCR 값·단계와 최근 3단 돌파·이탈 날짜(3봉 창, momentum-tm과 같은 계산)."""
+    if len(bars) < 2:
+        return {"bars": len(bars)}
+    s = tm_states(bars)
+    cur = s[-1]
+    cci_v, rsi_v = cur.cci, cur.rsi
+    if cci_v is None or rsi_v is None:
+        way = None
+    elif cci_v > 0 and rsi_v > 50:
+        way = "상방"
+    elif cci_v < 0 and rsi_v < 50:
+        way = "하방"
+    else:
+        way = "혼조"
+
+    def last_at(key: str):
+        for j in range(len(s) - 1, -1, -1):
+            if getattr(s[j], key) == 3:
+                return s[j].day.isoformat(), len(s) - 1 - j
+        return None, None
+
+    up_d, up_ago = last_at("long_level")
+    dn_d, dn_ago = last_at("short_level")
+    return {
+        "bars": len(bars),
+        "date": cur.day.isoformat(),
+        "stoch": _r1(cur.stoch),
+        "cci": _r1(cci_v),
+        "rsi": _r1(rsi_v),
+        "way": way,
+        "long": cur.long_level,
+        "short": cur.short_level,
+        "up3": up_d,
+        "up3_ago": up_ago,
+        "down3": dn_d,
+        "down3_ago": dn_ago,
+    }
+
+
+def scr_frames(daily: list[Bar], today) -> dict:
+    """일·주·월·연봉 SCR(스토캐 5·CCI 20·RSI 14, 원문 설정). 확정 봉 기준 + 진행 중 봉 참고."""
+    out = {}
+    for f, _ in FRAMES:
+        done, live = frame_bars(daily, f, today)
+        r = _scr_one(done)
+        if live is not None:
+            p = _scr_one(done + [live])
+            r["live"] = {
+                k: p.get(k) for k in ("date", "stoch", "cci", "rsi", "way", "long", "short")
+            }
+        out[f] = r
+    return out
+
+
+def scr_text(f: str, r: dict) -> str:
+    """한 시간축 한 줄(텔레그램·시험용)."""
+    name = dict(FRAMES)[f]
+    if not r or r.get("stoch") is None:
+        return f"{name}: 자료 부족({r.get('bars', 0)}봉)"
+
+    def n0(v) -> str:
+        return "-" if v is None else f"{v:.0f}"
+
+    vals = f"스토캐 {n0(r['stoch'])} · CCI {n0(r['cci'])} · RSI {n0(r['rsi'])}"
+    now = []
+    if r.get("long"):
+        now.append(f"{r['long']}단 돌파")
+    if r.get("short"):
+        now.append(f"{r['short']}단 이탈")
+    tail = f" · 마지막 3단 돌파 {r['up3']}" if r.get("up3") else " · 3단 돌파 기록 없음"
+    way = r.get("way") or "판단 불가"
+    return f"{name}: {way} · {vals} · 지금 {', '.join(now) or '신호 없음'}{tail}"
+
+
+def scr_short(r: dict) -> str:
+    """알림용 한 줄: 시간축마다 방향·지금 단계(확정 봉)."""
+    parts = []
+    for f, name in FRAMES:
+        x = (r.get("scr") or {}).get(f) or {}
+        if x.get("stoch") is None:
+            parts.append(f"{name[0]} 자료 부족")
+            continue
+        sig = []
+        if x.get("long"):
+            sig.append(f"{x['long']}단 돌파")
+        if x.get("short"):
+            sig.append(f"{x['short']}단 이탈")
+        parts.append(f"{name[0]} {x.get('way') or '-'}{'·' + '·'.join(sig) if sig else ''}")
+    return "SCR " + " / ".join(parts)
 
 
 def stage(r: dict) -> str:
@@ -270,7 +410,7 @@ def stage(r: dict) -> str:
 def history(r: dict) -> str:
     """장기 역배 이력 한 줄."""
     if not r.get("rev_start"):
-        return "자료 기간(약 5년) 안에 장기 역배(50<120일선) 없음"
+        return "최근 약 5년 안에 장기 역배(50<120일선) 없음"
     months = r["rev_bars"] / 21
     cut = "(자료 시작부터, 실제로는 더 김)" if r.get("rev_from_data_start") else ""
     tail = " · 아직 진행 중" if r.get("rev_ongoing") else " → 그 뒤 50일선이 120일선 위로"
@@ -301,6 +441,8 @@ def buy_text(rows: list[dict]) -> str:
             f"- {r['name']}({r['code']}) {r['close']:,.0f}원 · {stage(r)}"
             f" · 20일선 {r['ma']['20']:,.0f}원(깨지면 진입 X)"
         )
+        if r.get("scr"):
+            lines.append(f"  {scr_short(r)}")
     lines.append(
         "지표 분석 참고·미검증. 한 번에 사지 말고 분할로. 관심 목록이지 매수 추천이 아닙니다."
     )
@@ -340,6 +482,8 @@ def alert_text(rows: list[dict]) -> str:
             f"\n  이력: {history(r)}\n  지금: 120일선 대비 {_pct(r.get('gap_close_120'))},"
             f" 스토캐 {r['stoch']}{tag}"
         )
+        if r.get("scr"):
+            lines.append(f"  {scr_short(r)}")
     lines.append(
         "지표 분석 참고·미검증. 볼밴 상단+과매수 이탈 자리는 피하고,"
         " 눌림 뒤 지지선 위 스토캐 돌파에서 분할로."

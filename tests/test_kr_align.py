@@ -190,3 +190,48 @@ def test_analyze_reverse_runs():
     r = K.analyze(bars_from([400 - i for i in range(200)] + [200 + 3 * i for i in range(150)]))
     assert not r["rev_ongoing"] and r["rev_from_data_start"] and r["rev_bars"] > 50
     assert "자료 시작부터" in K.history(r)
+
+
+def _daily(start, end, f=lambda i: 100 + (i % 30)):
+    out, d, i = [], start, 0
+    while d <= end:
+        if d.weekday() < 5:
+            c = float(f(i))
+            out.append(Bar(d, c, c * 1.01, c * 0.99, c))
+            i += 1
+        d += timedelta(days=1)
+    return out
+
+
+def test_frame_bars_confirmation():
+    b = _daily(date(2024, 1, 1), date(2026, 11, 27))  # 11/27 금
+    w, live = K.frame_bars(b, "W", date(2026, 11, 29))
+    assert live is None and w[-1].day == date(2026, 11, 27)
+    m, live = K.frame_bars(b, "M", date(2026, 11, 29))  # 11/30 월이 남음
+    assert live is not None and live.day.month == 11 and m[-1].day.month == 10
+    m, live = K.frame_bars(b, "M", date(2026, 12, 1))  # 달이 바뀌면 확정
+    assert live is None and m[-1].day.month == 11
+    y, live = K.frame_bars(b, "Y", date(2026, 11, 29))
+    assert [x.day.year for x in y] == [2024, 2025] and live.day.year == 2026
+    y, live = K.frame_bars(b, "Y", date(2027, 1, 4))  # 해가 바뀌면 2026도 확정
+    assert live is None and y[-1].day.year == 2026
+
+
+def test_scr_frames_and_text():
+    b = _daily(date(2000, 1, 3), date(2026, 11, 27))
+    r = K.scr_frames(b, date(2026, 11, 29))
+    assert set(r) == {"D", "W", "M", "Y"}
+    assert r["D"]["stoch"] is not None and "live" not in r["D"]
+    assert r["Y"]["bars"] == 26 and r["Y"]["cci"] is not None
+    assert r["M"]["live"]["date"] == "2026-11-27"
+    short = K.scr_frames(b[-300:], date(2026, 11, 29))
+    assert K.scr_text("Y", short["Y"]).startswith("연봉: 자료 부족")
+    line = K.scr_short({"scr": r})
+    assert line.startswith("SCR 일 ") and " / 연 " in line
+
+
+def test_long_three_detected_on_frame():
+    closes = [100 - i for i in range(60)] + [40 + 4 * i for i in range(10)]
+    b = bars_from(closes)
+    r = K._scr_one(b)
+    assert r["up3"] is not None

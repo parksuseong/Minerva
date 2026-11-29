@@ -46,8 +46,34 @@
       스토캐(5)는 최근 5일 고저 범위에서 종가 위치(0~100)이고 80 이상은 고점 근처 마감(과매수)이다.
       과열 뒤 첫 꺾임이라 단기 조정이 올 수 있는 자리 → 지금 따라 사지 말라는 표시이고 매도 신호는 아니다(정배가 깨졌다는 뜻 아님).
       3봉 안의 일이라 오늘 스토캐는 다시 올라와 있을 수 있고, 강한 종목은 상단에 붙어 더 오르기도 한다.</p>
+    <p><b>SCR 일·주·월·연</b>: 스토캐(5)·CCI(20)·RSI(14)를 일봉·주봉·월봉·연봉(일봉을 묶음)으로 계산. 숫자는 스토캐/CCI/RSI.
+      방향 = CCI&gt;0·RSI&gt;50이면 상방, CCI&lt;0·RSI&lt;50이면 하방, 섞이면 혼조.
+      <b>N단 돌파</b> = 최근 3봉 안에 스토캐 20 → CCI −100 → RSI 30을 차례로 위로 넘은 개수(스토캐부터 이어져야 셈, 3단이면 셋 다).
+      <b>N단 이탈</b> = 같은 식으로 80·+100·70을 아래로 깬 개수(과열 꺾임).
+      「3단 돌파 날짜」는 그 시간축에서 마지막으로 셋 다 돌파한 봉. 값은 확정 봉(주봉은 금요일 마감, 월·연봉은 그 달·해 마지막 거래일 마감) 기준이고,
+      아직 안 끝난 이번 주·달·해는 「진행 중」으로 따로 보인다(바뀔 수 있음). 시간축이 길수록 늦지만 큰 흐름이다. 연봉은 상장이 짧으면 자료 부족이고, 오래된 종목은 상장 초기 야후 자료(합병·우회상장·액면 변경)가 이상해 값이 왜곡될 수 있다.
+      일·주·월이 같은 방향이면 강한 추세. 3단 돌파 때 스토캐가 바로 80 이상이면 한 박자 쉬고 다시 돌파할 때가 타점(원문 규칙).</p>
     <p>장 마감 전에는 오늘 봉을 쓰지 않는다(평일 16:20 확인). 원문 규칙이고 승률을 검증하지 않았다. 매수 추천이 아니고 주문과 연결되지 않는다.</p>
   </details>`;
+
+  const FR = [["D", "일"], ["W", "주"], ["M", "월"], ["Y", "연"]];
+  const n0 = (v) => (v == null ? "-" : UI.num(v, 0));
+  const wayTag = (w) => (w === "상방" ? `<span class="up">상방</span>` : w === "하방" ? `<span class="down">하방</span>` : esc(w || "-"));
+  function scrCell(scr) {
+    if (!scr) return "-";
+    return FR.map(([f, lab]) => {
+      const x = scr[f] || {};
+      if (x.stoch == null) return `<div><b>${lab}</b> 자료 부족(${n0(x.bars)}봉)</div>`;
+      const sig = [];
+      if (x.long) sig.push(`<span class="up">${x.long}단 돌파</span>`);
+      if (x.short) sig.push(`<span class="down">${x.short}단 이탈</span>`);
+      const up3 = x.up3 ? `3단 돌파 ${esc(x.up3)}${x.up3_ago ? `(${x.up3_ago}봉 전)` : "(이번 봉)"}` : "3단 돌파 없음";
+      const lv = x.live && x.live.stoch != null
+        ? `<br><span class="mini">진행 중: ${wayTag(x.live.way)} ${n0(x.live.stoch)}/${n0(x.live.cci)}/${n0(x.live.rsi)}${x.live.long ? ` · ${x.live.long}단 돌파` : ""}${x.live.short ? ` · ${x.live.short}단 이탈` : ""}</span>`
+        : "";
+      return `<div><b>${lab}</b> ${wayTag(x.way)} ${n0(x.stoch)}/${n0(x.cci)}/${n0(x.rsi)}${sig.length ? " · " + sig.join(" ") : ""}<br><span class="mini">${up3}</span>${lv}</div>`;
+    }).join("");
+  }
 
   function krTable(k) {
     if (!k || k.status !== "ok") return "";
@@ -58,6 +84,7 @@
       <td class="mini">${esc(r.history || r.last_reverse || "-")}</td>
       <td>${UI.num(r.pairs_up, 0)}/3<br><span class="mini">120일선 ${r.gap_close_120 == null ? "-" : `${r.gap_close_120 > 0 ? "+" : ""}${UI.num(r.gap_close_120, 1)}%`}</span></td>
       <td>${r.stoch == null ? "-" : UI.num(r.stoch, 0)}</td>
+      <td class="mini" style="min-width:15em">${scrCell(r.scr)}</td>
       <td>${r.ma && r.ma["20"] != null ? `${UI.num(r.ma["20"], 0)}원` : "-"}</td>
       <td class="mini">${r.caution ? "⚠️ 볼밴 상단 과매수 이탈" : r.buy_zone ? "🛒 눌림 매수각(20일선 위·스토캐 돌파, 분할)" : "-"}</td>
       <td>${UI.num(r.close, 0)}원</td></tr>`).join("");
@@ -65,7 +92,7 @@
     return `<section class="card"><h2>🇰🇷 국장 역배→정배 감시 <span class="mini">일봉 5·20·50·120일선 · ${esc(k.generated_at || "")}</span></h2>
       <p class="mini">${esc(k.note || "")}</p>
       <div class="scroll"><table class="acct"><thead><tr><th>종목</th><th>배열·단계</th><th>역배 이력</th><th>정배 쌍</th>
-      <th>스토캐</th><th>20일선<br><span class="mini">눌림 기준</span></th><th>참고</th><th>종가</th></tr></thead><tbody>${rows}</tbody></table></div>
+      <th>스토캐</th><th>SCR 일·주·월·연<br><span class="mini">스토캐/CCI/RSI</span></th><th>20일선<br><span class="mini">눌림 기준</span></th><th>참고</th><th>종가</th></tr></thead><tbody>${rows}</tbody></table></div>
       ${KR_GUIDE}
       ${errs ? `<p class="mini">받기 실패: ${errs}</p>` : ""}</section>`;
   }

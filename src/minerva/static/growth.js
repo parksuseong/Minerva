@@ -82,7 +82,7 @@
       <td><b>${esc(r.name)}</b><br><span class="mini">${esc(r.code)}</span></td>
       <td>${tag(r.state)}<br><span class="mini">${esc(r.stage || "")}</span></td>
       <td class="mini">${esc(r.history || r.last_reverse || "-")}</td>
-      <td>${UI.num(r.pairs_up, 0)}/3<br><span class="mini">120일선 ${r.gap_close_120 == null ? "-" : `${r.gap_close_120 > 0 ? "+" : ""}${UI.num(r.gap_close_120, 1)}%`}</span></td>
+      <td>${UI.num(r.pairs_up, 0)}/3<br><span class="mini">${(r.pairs || []).map((ok, i) => `${["5>20", "20>50", "50>120"][i]} ${ok ? "✓" : "✗"}`).join(" ")}</span><br><span class="mini">120일선 ${r.gap_close_120 == null ? "-" : `${r.gap_close_120 > 0 ? "+" : ""}${UI.num(r.gap_close_120, 1)}%`}</span></td>
       <td>${r.stoch == null ? "-" : UI.num(r.stoch, 0)}</td>
       <td class="mini" style="min-width:15em">${scrCell(r.scr)}</td>
       <td>${r.ma && r.ma["20"] != null ? `${UI.num(r.ma["20"], 0)}원` : "-"}</td>
@@ -91,7 +91,7 @@
     const errs = (Array.isArray(k.errors) ? k.errors : []).map((e) => `${esc(e.name || e.code)}: ${esc(e.error)}`).join(" · ");
     return `<section class="card"><h2>🇰🇷 국장 역배→정배 감시 <span class="mini">일봉 5·20·50·120일선 · ${esc(k.generated_at || "")}</span></h2>
       <p class="mini">${esc(k.note || "")}</p>
-      <div class="scroll"><table class="acct"><thead><tr><th>종목</th><th>배열·단계</th><th>역배 이력</th><th>정배 쌍</th>
+      <div class="scroll"><table class="acct"><thead><tr><th>종목</th><th>배열·단계</th><th>역배 이력</th><th>정배 쌍<br><span class="mini">이평선 배열</span></th>
       <th>스토캐</th><th>SCR 일·주·월·연<br><span class="mini">스토캐/CCI/RSI</span></th><th>20일선<br><span class="mini">눌림 기준</span></th><th>참고</th><th>종가</th></tr></thead><tbody>${rows}</tbody></table></div>
       ${KR_GUIDE}
       ${errs ? `<p class="mini">받기 실패: ${errs}</p>` : ""}</section>`;

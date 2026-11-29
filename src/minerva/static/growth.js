@@ -82,7 +82,7 @@
       <td><b>${esc(r.name)}</b><br><span class="mini">${esc(r.code)}</span></td>
       <td>${tag(r.state)}<br><span class="mini">${esc(r.stage || "")}</span></td>
       <td class="mini">${esc(r.history || r.last_reverse || "-")}</td>
-      <td>${UI.num(r.pairs_up, 0)}/3<br><span class="mini">${(r.pairs || []).map((ok, i) => `${["5>20", "20>50", "50>120"][i]} ${ok ? "✓" : "✗"}`).join(" ")}</span><br><span class="mini">120일선 ${r.gap_close_120 == null ? "-" : `${r.gap_close_120 > 0 ? "+" : ""}${UI.num(r.gap_close_120, 1)}%`}</span></td>
+      <td>${UI.num(r.pairs_up, 0)}/3<br><span class="mini">${(r.pairs || []).map((ok, i) => `${["5>20", "20>50", "50>120"][i]} ${ok ? "✓" : "✗"}`).join(" ")}</span><br><span class="mini">${[5, 20, 50, 120].map((n) => `${n}일 ${r.ma && r.ma[n] != null ? UI.num(r.ma[n], 0) : "-"}`).join(" · ")}</span><br><span class="mini">120일선 ${r.gap_close_120 == null ? "-" : `${r.gap_close_120 > 0 ? "+" : ""}${UI.num(r.gap_close_120, 1)}%`}</span></td>
       <td>${r.stoch == null ? "-" : UI.num(r.stoch, 0)}</td>
       <td class="mini" style="min-width:15em">${scrCell(r.scr)}</td>
       <td>${r.ma && r.ma["20"] != null ? `${UI.num(r.ma["20"], 0)}원` : "-"}</td>
